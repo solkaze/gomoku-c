@@ -12,6 +12,7 @@
 
 #include "evaluate.h"
 #include "four_win.h"
+#include "prohibit.h"
 #include "zobrist_hash.h"
 
 typedef struct {
@@ -117,6 +118,32 @@ static void sortMoves(MoveList* list, int side, int depth, int bestCell) {
 }
 
 //*====================
+//* 見込みの薄い手を浅く読む (LMR)
+//*====================
+// 並べ替えで後ろになった手は、まず浅く読む。今の最善より良さそうなら本来の深さで読み直す
+
+#define REDUCTION_MIN_DEPTH 3  // 残りがこれより浅ければ、減らさずに読む
+
+// 四や三を作る手と、それを防ぐ手。局面を大きく動かすので、後ろにあっても浅くしない
+static UInt256 findTacticalCells(const BitBoard* own, const BitBoard* other) {
+    const UInt256 empty = emptyCells(own, other);
+    const Shape mine    = analyzeShape(own->bits, empty, needsExactFive(own->stone));
+    const Shape theirs  = analyzeShape(other->bits, empty, needsExactFive(other->stone));
+
+    const UInt256 attack = u256Or(u256Or(mine.openFour, mine.four), mine.three);
+    const UInt256 defend = u256Or(u256Or(theirs.openFour, theirs.fourThree), theirs.fourFour);
+    return u256Or(attack, defend);
+}
+
+// 何手浅く読むか。indexは並べ替え後の順番
+static int reductionFor(int depth, int index) {
+    if (depth < REDUCTION_MIN_DEPTH || index < 4) return 0;
+    if (depth >= 6 && index >= 40) return 3;
+    if (depth >= 4 && index >= 16) return 2;
+    return 1;
+}
+
+//*====================
 //* 候補手
 //*====================
 
@@ -190,6 +217,30 @@ static void takeStone(Position* pos, BitBoard* side, Move move) {
 #define FOUR_WIN_NODES_ROOT 100000
 #define FOUR_WIN_NODES_INNER 200
 
+static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaximizingPlayer, Move put);
+
+// 手番の側がmoveに置いた後の評価値。depthは置いた後に読む深さ
+// 最初の手以外は(PVS)、今の最善より良いかだけを狭い範囲で確かめ、良さそうなときだけ読み直す
+static int searchMove(Position* pos, BitBoard* side, Move move, int depth, int alpha, int beta, bool isMaximizingPlayer,
+                      bool isFirst, int reduction) {
+    putStone(pos, side, move);
+    int eval;
+    if (isFirst) {
+        eval = alphaBeta(pos, depth, alpha, beta, !isMaximizingPlayer, move);
+    } else {
+        const int low = isMaximizingPlayer ? alpha : beta - 1, high = low + 1;
+        eval = alphaBeta(pos, depth - reduction, low, high, !isMaximizingPlayer, move);
+        if (reduction > 0 && !isStopped() && (isMaximizingPlayer ? eval > alpha : eval < beta)) {
+            eval = alphaBeta(pos, depth, low, high, !isMaximizingPlayer, move);
+        }
+        if (!isStopped() && eval > alpha && eval < beta) {
+            eval = alphaBeta(pos, depth, alpha, beta, !isMaximizingPlayer, move);
+        }
+    }
+    takeStone(pos, side, move);
+    return eval;
+}
+
 // 中断の合図があれば0を返す。呼び出し側はisStopped()を確認し、その値を使わないこと
 static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaximizingPlayer, Move put) {
     if (checkStop()) return 0;
@@ -227,7 +278,11 @@ static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaxim
         ttStore(pos->hashKey, MAX_DEPTH, score, BOUND_EXACT, cellIndex(fourWin.y, fourWin.x));
         return score;
     }
+
     sortMoves(&list, isMaximizingPlayer, depth, bestCell);
+
+    UInt256 tactical = {{0}};
+    if (depth >= REDUCTION_MIN_DEPTH) tactical = findTacticalCells(side, other);
 
     const int initialAlpha = alpha, initialBeta = beta;
     int bestEval = isMaximizingPlayer ? -INF : INF;
@@ -236,9 +291,8 @@ static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaxim
         const Move move = list.moves[i];
         const int cell  = cellIndex(move.y, move.x);
 
-        putStone(pos, side, move);
-        const int eval = alphaBeta(pos, depth - 1, alpha, beta, !isMaximizingPlayer, move);
-        takeStone(pos, side, move);
+        const int reduction = u256Test(&tactical, cell) ? 0 : reductionFor(depth, i);
+        const int eval = searchMove(pos, side, move, depth - 1, alpha, beta, isMaximizingPlayer, i == 0, reduction);
         if (isStopped()) return 0;
 
         if (isMaximizingPlayer ? eval > bestEval : eval < bestEval) {
@@ -272,9 +326,7 @@ static SearchResult searchBestMoveAtDepth(Position* pos, const MoveList* list, i
     for (int i = 0; i < list->count; ++i) {
         const Move move = list->moves[i];
 
-        putStone(pos, &pos->computer, move);
-        const int score = alphaBeta(pos, depth, best.score, INF, false, move);
-        takeStone(pos, &pos->computer, move);
+        const int score = searchMove(pos, &pos->computer, move, depth, best.score, INF, true, i == 0, 0);
         if (isStopped()) break;
 
         if (score > best.score) best = (SearchResult){move, score};

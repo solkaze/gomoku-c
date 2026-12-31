@@ -25,6 +25,7 @@ typedef struct {
     UInt256 four;        // 置けば四になる
     UInt256 fourFour;    // 置けば2方向で四になる
     UInt256 fourThree;   // 置けば四と三が別の方向にできる
+    UInt256 three;       // 置けば三になる
     UInt256 threeThree;  // 置けば2方向で三になる
     int openThrees;      // 放置すると両端の空いた四になる三の数
     int potential;       // 将来五連になりうる並びの点数

@@ -238,7 +238,8 @@ Shape analyzeShape(UInt256 own, UInt256 empty, bool exactFive) {
         anyFour             = u256Or(anyFour, four);
         anyThree            = u256Or(anyThree, three);
     }
-    shape.four = anyFour;
+    shape.four  = anyFour;
+    shape.three = anyThree;
     return shape;
 }
 

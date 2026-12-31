@@ -171,6 +171,7 @@ static Shape referenceShape(Board board, int stone, bool exactFive) {
 
             if (fours >= 1) u256Set(&shape.four, cell);
             if (fours >= 2) u256Set(&shape.fourFour, cell);
+            if (threes >= 1) u256Set(&shape.three, cell);
             if (threes >= 2) u256Set(&shape.threeThree, cell);
             // 同じ方向だけで四と三を兼ねるものは四三に含めない
             if (fours >= 1 && threes >= 1 && !(fours == 1 && threes == 1 && both == 1)) {
@@ -195,7 +196,8 @@ static void testAnalyzeShape(void) {
         const Shape b = referenceShape(board, STONE_BLACK, t % 2);
         if (!sameCells(a.five, b.five) || !sameCells(a.openFour, b.openFour) || !sameCells(a.four, b.four) ||
             !sameCells(a.fourFour, b.fourFour) || !sameCells(a.fourThree, b.fourThree) ||
-            !sameCells(a.threeThree, b.threeThree) || a.openThrees != b.openThrees || a.potential != b.potential) {
+            !sameCells(a.threeThree, b.threeThree) || !sameCells(a.three, b.three) || a.openThrees != b.openThrees ||
+            a.potential != b.potential) {
             ++mismatches;
         }
     }
