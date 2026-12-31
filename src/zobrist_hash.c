@@ -1,20 +1,43 @@
 #include "zobrist_hash.h"
 
+#include <stdatomic.h>
+#include <stddef.h>
+
 // 置換表の大きさ (16バイト × 4 × 2^20 = 64MB)
 #define BUCKET_BITS 20
 #define BUCKET_COUNT (1U << BUCKET_BITS)
 #define BUCKET_SIZE 4
 
+// 複数のスレッドがロックなしで読み書きする。keyには本来の値とdataの排他的論理和を入れ、
+// 別々のスレッドが書いたkeyとdataが混ざったエントリは、読むときにキーの不一致として捨てる
 typedef struct {
-    uint64_t key;
-    int32_t score;       // 評価スコア
-    uint8_t depth;       // 探索の深さ
-    uint8_t bound;       // BoundType
-    uint8_t generation;  // 記録したときの探索番号
-    uint8_t bestCell;    // 最善手のマス。次に探索するとき最初に調べる
+    _Atomic uint64_t key;
+    _Atomic uint64_t data;  // packData()の値。0なら未使用
 } TtEntry;
 
 _Static_assert(sizeof(TtEntry) == 16, "TtEntryは16バイト");
+
+// dataの中身
+typedef struct {
+    int score;           // 評価スコア
+    int depth;           // 探索の深さ
+    BoundType bound;     // 評価スコアの種類
+    uint8_t generation;  // 記録したときの探索番号
+    int bestCell;        // 最善手のマス。次に探索するとき最初に調べる
+} TtData;
+
+static uint64_t packData(TtData data) {
+    return (uint64_t)(uint32_t)data.score << 32 | (uint64_t)data.depth << 24 | (uint64_t)data.bound << 16 |
+           (uint64_t)data.generation << 8 | (uint64_t)data.bestCell;
+}
+
+static TtData unpackData(uint64_t bits) {
+    return (TtData){.score      = (int32_t)(uint32_t)(bits >> 32),
+                    .depth      = (int)(bits >> 24 & 0xFF),
+                    .bound      = (BoundType)(bits >> 16 & 0xFF),
+                    .generation = (uint8_t)(bits >> 8),
+                    .bestCell   = (int)(bits & 0xFF)};
+}
 
 // 1つのハッシュ値に対応する記録場所。キャッシュライン1本に収める
 typedef struct {
@@ -66,56 +89,59 @@ static TtBucket* findBucket(uint64_t key) {
 }
 
 // 残す価値。今回の探索で記録したものを優先し、その中では深いものほど高い
-static int entryValue(const TtEntry* entry) {
-    if (entry->bound == BOUND_NONE) return -1;
-    return entry->depth + (entry->generation == currentGeneration ? 256 : 0);
+static int dataValue(uint64_t bits) {
+    if (bits == 0) return -1;
+    const TtData data = unpackData(bits);
+    return data.depth + (data.generation == currentGeneration ? 256 : 0);
 }
 
 void ttStore(uint64_t key, int depth, int score, BoundType bound, int bestCell) {
     TtBucket* bucket = findBucket(key);
-    TtEntry* target  = &bucket->entries[0];
+    TtEntry* target  = NULL;
+    int lowest       = INF;
 
     for (int i = 0; i < BUCKET_SIZE; ++i) {
-        TtEntry* entry = &bucket->entries[i];
-        if (entry->bound != BOUND_NONE && entry->key == key) {
+        TtEntry* entry      = &bucket->entries[i];
+        const uint64_t bits = atomic_load_explicit(&entry->data, memory_order_relaxed);
+        if (bits != 0 && (atomic_load_explicit(&entry->key, memory_order_relaxed) ^ bits) == key) {
             target = entry;  // 同じ盤面は上書きする
             break;
         }
-        if (entryValue(entry) < entryValue(target)) target = entry;
+        if (dataValue(bits) < lowest) {
+            lowest = dataValue(bits);
+            target = entry;
+        }
     }
 
-    *target = (TtEntry){.key        = key,
-                        .score      = score,
-                        .depth      = (uint8_t)depth,
-                        .bound      = (uint8_t)bound,
-                        .generation = currentGeneration,
-                        .bestCell   = (uint8_t)bestCell};
+    const uint64_t bits = packData((TtData){score, depth, bound, currentGeneration, bestCell});
+    atomic_store_explicit(&target->key, key ^ bits, memory_order_relaxed);
+    atomic_store_explicit(&target->data, bits, memory_order_relaxed);
 }
 
 bool ttRetrieve(uint64_t key, int depth, int* alpha, int* beta, int* score, bool isMaximizingPlayer, int* bestCell) {
-    *bestCell = NO_CELL;
-
-    const TtBucket* bucket = findBucket(key);
+    *bestCell        = NO_CELL;
+    TtBucket* bucket = findBucket(key);
 
     for (int i = 0; i < BUCKET_SIZE; ++i) {
-        const TtEntry* entry = &bucket->entries[i];
-        if (entry->bound == BOUND_NONE || entry->key != key) continue;
+        const uint64_t bits = atomic_load_explicit(&bucket->entries[i].data, memory_order_relaxed);
+        if (bits == 0 || (atomic_load_explicit(&bucket->entries[i].key, memory_order_relaxed) ^ bits) != key) continue;
 
-        *bestCell = entry->bestCell;
-        if (entry->depth < depth) return false;
+        const TtData data = unpackData(bits);
+        *bestCell         = data.bestCell;
+        if (data.depth < depth) return false;
 
-        switch ((BoundType)entry->bound) {
+        switch (data.bound) {
             case BOUND_EXACT:
                 // 正確なスコアが保存されている場合、そのまま返す
-                *score = entry->score;
+                *score = data.score;
                 return true;
             case BOUND_LOWER:
                 // 下限値が保存されている場合、アルファ値を調整
-                if (entry->score > *alpha) *alpha = entry->score;
+                if (data.score > *alpha) *alpha = data.score;
                 break;
             case BOUND_UPPER:
                 // 上限値が保存されている場合、ベータ値を調整
-                if (entry->score < *beta) *beta = entry->score;
+                if (data.score < *beta) *beta = data.score;
                 break;
             case BOUND_NONE:
                 break;

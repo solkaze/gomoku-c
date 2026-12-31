@@ -3,11 +3,15 @@
 
 #include "alpha_beta.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "evaluate.h"
+#include "four_win.h"
 #include "zobrist_hash.h"
 
 typedef struct {
@@ -31,11 +35,11 @@ static bool searchOrderReady = false;
 //*====================
 
 // 時刻を確認する間隔(局面数)
-#define TIME_CHECK_INTERVAL 1024
+#define TIME_CHECK_INTERVAL 64
 
-static long long deadlineMs;  // 0なら無制限
-static bool timeUp;           // trueになったら、探索中の値は信用できない
-static int nodesUntilTimeCheck;
+static long long deadlineMs;       // 0なら無制限
+static atomic_bool stopRequested;  // 全スレッドへの中断の合図。trueになったら、探索中の値は信用できない
+static _Thread_local int nodesUntilTimeCheck;
 
 static long long nowMs(void) {
     struct timespec now;
@@ -43,25 +47,33 @@ static long long nowMs(void) {
     return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
 }
 
-static bool checkTimeUp(void) {
-    if (!timeUp && deadlineMs != 0 && --nodesUntilTimeCheck <= 0) {
+static bool isStopped(void) {
+    return atomic_load_explicit(&stopRequested, memory_order_relaxed);
+}
+
+static void requestStop(void) {
+    atomic_store_explicit(&stopRequested, true, memory_order_relaxed);
+}
+
+static bool checkStop(void) {
+    if (deadlineMs != 0 && --nodesUntilTimeCheck <= 0) {
         nodesUntilTimeCheck = TIME_CHECK_INTERVAL;
-        timeUp              = nowMs() >= deadlineMs;
+        if (nowMs() >= deadlineMs) requestStop();
     }
-    return timeUp;
+    return isStopped();
 }
 
 //*====================
 //* 手の並べ替え
 //*====================
-// 枝刈りを起こした手は別の局面でも有効なことが多いので、先に調べる
+// 枝刈りを起こした手は別の局面でも有効なことが多いので、先に調べる。記録はスレッドごとに持つ
 
 #define BOARD_BITS 256
 #define KILLER_COUNT 2
 #define HISTORY_LIMIT 1000000
 
-static int history[2][BOARD_BITS];                // 手番とマスごとの、枝刈りを起こした実績
-static int killers[MAX_DEPTH + 1][KILLER_COUNT];  // 残り深さごとの、最近枝刈りを起こしたマス
+static _Thread_local int history[2][BOARD_BITS];                // 手番とマスごとの、枝刈りを起こした実績
+static _Thread_local int killers[MAX_DEPTH + 1][KILLER_COUNT];  // 残り深さごとの、最近枝刈りを起こしたマス
 
 static void resetMoveOrdering(void) {
     memset(history, 0, sizeof history);
@@ -174,9 +186,13 @@ static void takeStone(Position* pos, BitBoard* side, Move move) {
     pos->hashKey = ttToggle(pos->hashKey, side->stone, move.y, move.x);
 }
 
-// 時間切れになったら0を返す。呼び出し側はtimeUpを確認し、その値を使わないこと
+// 四追いで調べる局面数の上限。最初に1度だけ深く調べ、探索の途中では短く済ませる
+#define FOUR_WIN_NODES_ROOT 100000
+#define FOUR_WIN_NODES_INNER 200
+
+// 中断の合図があれば0を返す。呼び出し側はisStopped()を確認し、その値を使わないこと
 static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaximizingPlayer, Move put) {
-    if (checkTimeUp()) return 0;
+    if (checkStop()) return 0;
 
     // 禁じ手かどうかは最後の1手で決まるので、置換表より先に調べる
     switch (isWin(&pos->computer, &pos->opponent, put)) {
@@ -203,6 +219,14 @@ static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaxim
     MoveList list;
     if (listCandidates(side, other, &list)) return isMaximizingPlayer ? SCORE_FIVE : -SCORE_FIVE;
     if (list.count == 0) return evaluate(&pos->computer, &pos->opponent, isMaximizingPlayer);  // 満局
+
+    // 四を打ち続けて勝てる局面なら、読む深さによらず勝ちが確定する
+    Move fourWin;
+    if (findFourWin(side, other, pos->hashKey, FOUR_WIN_NODES_INNER, &fourWin)) {
+        const int score = isMaximizingPlayer ? SCORE_FIVE : -SCORE_FIVE;
+        ttStore(pos->hashKey, MAX_DEPTH, score, BOUND_EXACT, cellIndex(fourWin.y, fourWin.x));
+        return score;
+    }
     sortMoves(&list, isMaximizingPlayer, depth, bestCell);
 
     const int initialAlpha = alpha, initialBeta = beta;
@@ -215,7 +239,7 @@ static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaxim
         putStone(pos, side, move);
         const int eval = alphaBeta(pos, depth - 1, alpha, beta, !isMaximizingPlayer, move);
         takeStone(pos, side, move);
-        if (timeUp) return 0;
+        if (isStopped()) return 0;
 
         if (isMaximizingPlayer ? eval > bestEval : eval < bestEval) {
             bestEval = eval;
@@ -241,7 +265,7 @@ static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaxim
     return bestEval;
 }
 
-// 時間切れなら、それまでに調べ終えた手の中の最善を返す。1手も終わっていなければscoreは-INF
+// 中断されたら、それまでに調べ終えた手の中の最善を返す。1手も終わっていなければscoreは-INF
 static SearchResult searchBestMoveAtDepth(Position* pos, const MoveList* list, int depth) {
     SearchResult best = {list->moves[0], -INF};
 
@@ -251,7 +275,7 @@ static SearchResult searchBestMoveAtDepth(Position* pos, const MoveList* list, i
         putStone(pos, &pos->computer, move);
         const int score = alphaBeta(pos, depth, best.score, INF, false, move);
         takeStone(pos, &pos->computer, move);
-        if (timeUp) break;
+        if (isStopped()) break;
 
         if (score > best.score) best = (SearchResult){move, score};
     }
@@ -268,14 +292,109 @@ static void moveToFront(MoveList* list, Move move) {
     }
 }
 
+//*====================
+//* 並列化
+//*====================
+// 全スレッドが同じ局面を、置換表を共有しながら別々に読む。あるスレッドが調べた結果を他のスレッドが
+// 使えるので、全体として速く深く読める。同じ所ばかり調べないように、読む深さと手の順序をずらす
+
+#define MAX_THREADS 64
+
+typedef struct {
+    int id;  // 0は呼び出し元のスレッド
+    int maxDepth;
+    int completedDepth;  // 最後まで読み終えた深さ
+    Position pos;
+    MoveList list;
+    SearchResult best;
+} Worker;
+
+static Worker workers[MAX_THREADS];
+static int requestedThreads = SEARCH_THREADS;
+
+void setSearchThreads(int count) {
+    requestedThreads = count;
+}
+
+static int threadCount(void) {
+    const long count = requestedThreads > 0 ? requestedThreads : sysconf(_SC_NPROCESSORS_ONLN);
+    return count < 1 ? 1 : count > MAX_THREADS ? MAX_THREADS : (int)count;
+}
+
+// 先頭以外の手をoffset個ずらす
+static void rotateMoves(MoveList* list, int offset) {
+    MoveList original = *list;
+    const int others  = list->count - 1;
+    for (int i = 0; i < others; ++i) list->moves[1 + i] = original.moves[1 + (i + offset) % others];
+}
+
+static void printDepthResult(const Worker* worker, int depth) {
+    printf("----------\n");
+    printf("探索深度: %d%s\n", depth + 1, isStopped() ? " (中断)" : "");
+    printf("深度 %d の最適手: %d, %d\n", depth + 1, worker->best.move.x, worker->best.move.y);
+    printf("評価値: %d\n", worker->best.score);
+    printf("----------\n");
+    fflush(stdout);
+}
+
+static void* runWorker(void* argument) {
+    Worker* worker      = argument;
+    const bool isMain   = worker->id == 0;
+    nodesUntilTimeCheck = TIME_CHECK_INTERVAL;
+    resetMoveOrdering();
+    fourWinReset();
+    if (!isMain) rotateMoves(&worker->list, worker->id);
+
+    // 半分のスレッドは1手深い所から始める
+    for (int depth = worker->id % 2; depth < worker->maxDepth; ++depth) {
+        // 深さごとの最適手を、前回の最適手から順に探索
+        moveToFront(&worker->list, worker->best.move);
+        const SearchResult result = searchBestMoveAtDepth(&worker->pos, &worker->list, depth);
+        if (result.score != -INF) worker->best = result;
+        if (!isStopped()) worker->completedDepth = depth + 1;
+
+        // 深さごとの結果を表示（デバッグ用）
+        if (isMain) printDepthResult(worker, depth);
+
+        // 勝ちが見つかれば全スレッドを止める。負けが確定したときも、それ以上読まない
+        if (worker->best.score >= SCORE_FIVE) requestStop();
+        if (isStopped() || worker->best.score <= -SCORE_FIVE) break;
+    }
+
+    if (isMain) requestStop();
+    return NULL;
+}
+
+// 全スレッドで探索し、最も信頼できる結果を返す
+static SearchResult searchInParallel(const Position* pos, const MoveList* list, int maxDepth) {
+    pthread_t threads[MAX_THREADS];
+    const int wanted = maxDepth > 1 ? threadCount() : 1;
+    int started      = 1;
+
+    for (int i = 0; i < wanted; ++i) {
+        workers[i] = (Worker){i, maxDepth, 0, *pos, *list, {list->moves[0], -INF}};
+    }
+    // スレッドを作れなければ、作れた数だけで続ける
+    while (started < wanted && pthread_create(&threads[started], NULL, runWorker, &workers[started]) == 0) ++started;
+    runWorker(&workers[0]);
+    for (int i = 1; i < started; ++i) pthread_join(threads[i], NULL);
+
+    // 勝ちを見つけたスレッドを優先し、なければ最も深く読み終えたスレッドに従う
+    const Worker* chosen = &workers[0];
+    for (int i = 1; i < started; ++i) {
+        const bool wins = workers[i].best.score >= SCORE_FIVE, chosenWins = chosen->best.score >= SCORE_FIVE;
+        if (wins != chosenWins ? wins : workers[i].completedDepth > chosen->completedDepth) chosen = &workers[i];
+    }
+    return chosen->best;
+}
+
 SearchResult iterativeDeepening(int board[][BOARD_SIZE], int comStone, int oppStone, int maxDepth, int timeLimitMs) {
     if (maxDepth > MAX_DEPTH) maxDepth = MAX_DEPTH;
-    deadlineMs          = timeLimitMs > 0 ? nowMs() + timeLimitMs : 0;
-    timeUp              = false;
-    nodesUntilTimeCheck = TIME_CHECK_INTERVAL;
+    atomic_store(&stopRequested, false);
+    deadlineMs = timeLimitMs > 0 ? nowMs() + timeLimitMs : 0;
 
     ttNewSearch();
-    resetMoveOrdering();
+    fourWinReset();
     if (!searchOrderReady) generateSearchOrder((Move){BOARD_SIZE / 2, BOARD_SIZE / 2});
 
     // 脅威を検出したら、その近くから順に調べる
@@ -305,23 +424,15 @@ SearchResult iterativeDeepening(int board[][BOARD_SIZE], int comStone, int oppSt
         maxDepth = 1;  // 選ぶ余地がない
     }
 
-    for (int depth = 0; depth < maxDepth; ++depth) {
-        // 深さごとの最適手を、前回の最適手から順に探索
-        moveToFront(&list, best.move);
-        const SearchResult result = searchBestMoveAtDepth(&pos, &list, depth);
-        if (result.score != -INF) best = result;
-
-        // 深さごとの結果を表示（デバッグ用）
-        printf("----------\n");
-        printf("探索深度: %d%s\n", depth + 1, timeUp ? " (時間切れ)" : "");
-        printf("深度 %d の最適手: %d, %d\n", depth + 1, best.move.x, best.move.y);
-        printf("評価値: %d\n", best.score);
-        printf("----------\n");
-        fflush(stdout);
-
-        // 時間切れか、勝敗が確定したら処理を止める
-        if (timeUp || best.score >= SCORE_FIVE || best.score <= -SCORE_FIVE) break;
+    // 四を打ち続けて勝てるなら、それ以上読む必要がない
+    Move fourWin;
+    if (!canWin && findFourWin(&pos.computer, &pos.opponent, pos.hashKey, FOUR_WIN_NODES_ROOT, &fourWin)) {
+        printf("==四追いで勝ち==\n");
+        best     = (SearchResult){fourWin, SCORE_FIVE};
+        maxDepth = 0;
     }
+
+    if (maxDepth > 0) best = searchInParallel(&pos, &list, maxDepth);
 
     // 次の手は、今回の着手点の近くから順に調べる
     generateSearchOrder(best.move);

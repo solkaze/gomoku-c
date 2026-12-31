@@ -28,7 +28,7 @@ WARNINGS     := -Wall -Wextra
 # ビルドするマシンのSIMD命令(AVX2など)を使う。別のマシンに配布する場合は make ARCH_FLAGS= で無効化
 ARCH_FLAGS   ?= -march=native
 
-COMMON_FLAGS := $(C_STD) $(WARNINGS) $(ARCH_FLAGS) -MMD -MP
+COMMON_FLAGS := $(C_STD) $(WARNINGS) $(ARCH_FLAGS) -pthread -MMD -MP
 INCLUDES     := -I$(INC_DIR)
 
 CURSES_CFLAGS :=
@@ -41,7 +41,7 @@ OPT_FLAGS_DEBUG   := -O0 -g3
 
 CFLAGS_RELEASE := $(COMMON_FLAGS) $(OPT_FLAGS_RELEASE) $(INCLUDES) $(CURSES_CFLAGS)
 CFLAGS_DEBUG   := $(COMMON_FLAGS) $(OPT_FLAGS_DEBUG)   $(INCLUDES) $(CURSES_CFLAGS)
-LDFLAGS_COMMON   := $(CURSES_LIBS)
+LDFLAGS_COMMON   := -pthread $(CURSES_LIBS)
 
 
 SRCS := \
@@ -50,6 +50,7 @@ SRCS := \
   $(SRC_DIR)/bit_board.c \
   $(SRC_DIR)/csv_data.c \
   $(SRC_DIR)/evaluate.c \
+  $(SRC_DIR)/four_win.c \
   $(SRC_DIR)/gomoku_ai.c \
   $(SRC_DIR)/gomoku.c \
   $(SRC_DIR)/prohibit.c \
@@ -114,7 +115,7 @@ run: release
 
 # --- Tests: 本体のオブジェクトをそのままリンクして検証する ---
 TEST_BIN  := $(BUILD_DIR)/release/test_ai
-TEST_OBJS := $(filter-out %/gomoku.o %/.libgomoku.o,$(OBJS_RELEASE))
+TEST_OBJS := $(filter-out %/gomoku.o,$(OBJS_RELEASE))
 
 .PHONY: test
 test: $(TEST_BIN)

@@ -5,7 +5,20 @@
 
 #include "alpha_beta.h"
 #include "evaluate.h"
+#include "four_win.h"
 #include "prohibit.h"
+#include "zobrist_hash.h"
+
+// gomoku.cの代わりに定義する
+int check = SANSAN | SHISHI;
+
+int checkOutPos(int x, int y) {
+    return x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE;
+}
+
+// .libgomoku.cの判定
+int lenCheck(int board[][BOARD_SIZE], int x, int y);
+int isForbidden(int board[][BOARD_SIZE], int x, int y);
 
 static int failures = 0;
 
@@ -100,14 +113,28 @@ static int countWindow(Board board, int stone, int y, int x, int d, int length) 
     return count;
 }
 
+// 長連が五にならないときは、両隣に自分の石がある並びを数えない
+static bool touchesOwn(Board board, int stone, int y, int x, int d, int length) {
+    const int dy = DIRECTIONS[d][0], dx = DIRECTIONS[d][1];
+    const int endY = y + length * dy, endX = x + length * dx;
+    return (isInBounds(y - dy, x - dx) && board[y - dy][x - dx] == stone) ||
+           (isInBounds(endY, endX) && board[endY][endX] == stone);
+}
+
+static int countFiveWindow(Board board, int stone, int y, int x, int d, bool exactFive) {
+    if (exactFive && touchesOwn(board, stone, y, x, d, 5)) return -1;
+    return countWindow(board, stone, y, x, d, 5);
+}
+
 // (y, x)から始まる6マスの両端が空き、中の4マスに自分の石がcount個あるか
-static bool isOpenWindow(Board board, int stone, int y, int x, int d, int count) {
+static bool isOpenWindow(Board board, int stone, int y, int x, int d, int count, bool exactFive) {
     const int endY = y + 5 * DIRECTIONS[d][0], endX = x + 5 * DIRECTIONS[d][1];
+    if (exactFive && touchesOwn(board, stone, y, x, d, 6)) return false;
     return countWindow(board, stone, y, x, d, 6) == count && board[y][x] == STONE_SPACE &&
            board[endY][endX] == STONE_SPACE;
 }
 
-static Shape referenceShape(Board board, int stone) {
+static Shape referenceShape(Board board, int stone, bool exactFive) {
     static const int windowScores[6] = {0, 1, 10, 60, 200, 0};
     Shape shape                      = {0};
 
@@ -118,23 +145,24 @@ static Shape referenceShape(Board board, int stone) {
 
             for (int d = 0; d < DIRECTION_COUNT; ++d) {
                 const int dy = DIRECTIONS[d][0], dx = DIRECTIONS[d][1];
-                const int count = countWindow(board, stone, y, x, d, 5);
+                const int count = countFiveWindow(board, stone, y, x, d, exactFive);
                 if (count > 0) shape.potential += windowScores[count];
-                shape.openThrees += isOpenWindow(board, stone, y, x, d, 3) &&
-                                    !(isInBounds(y - dy, x - dx) && isOpenWindow(board, stone, y - dy, x - dx, d, 3));
+                shape.openThrees +=
+                    isOpenWindow(board, stone, y, x, d, 3, exactFive) &&
+                    !(isInBounds(y - dy, x - dx) && isOpenWindow(board, stone, y - dy, x - dx, d, 3, exactFive));
                 if (board[y][x] != STONE_SPACE) continue;
 
                 bool four = false, three = false;
                 for (int k = 0; k < 5; ++k) {
-                    const int around = countWindow(board, stone, y - k * dy, x - k * dx, d, 5);
+                    const int around = countFiveWindow(board, stone, y - k * dy, x - k * dx, d, exactFive);
                     if (around == 4) u256Set(&shape.five, cell);
                     if (around == 3) four = true;
                 }
                 for (int k = 1; k <= 4; ++k) {
                     const int startY = y - k * dy, startX = x - k * dx;
                     if (!isInBounds(startY, startX)) continue;
-                    if (isOpenWindow(board, stone, startY, startX, d, 3)) u256Set(&shape.openFour, cell);
-                    if (isOpenWindow(board, stone, startY, startX, d, 2)) three = true;
+                    if (isOpenWindow(board, stone, startY, startX, d, 3, exactFive)) u256Set(&shape.openFour, cell);
+                    if (isOpenWindow(board, stone, startY, startX, d, 2, exactFive)) three = true;
                 }
                 fours += four;
                 threes += three;
@@ -163,8 +191,8 @@ static void testAnalyzeShape(void) {
         Board board;
         randomBoard(board);
         const BitBoard own = makeBitBoard(STONE_BLACK, board), other = makeBitBoard(STONE_WHITE, board);
-        const Shape a = analyzeShape(own.bits, emptyCells(&own, &other));
-        const Shape b = referenceShape(board, STONE_BLACK);
+        const Shape a = analyzeShape(own.bits, emptyCells(&own, &other), t % 2);
+        const Shape b = referenceShape(board, STONE_BLACK, t % 2);
         if (!sameCells(a.five, b.five) || !sameCells(a.openFour, b.openFour) || !sameCells(a.four, b.four) ||
             !sameCells(a.fourFour, b.fourFour) || !sameCells(a.fourThree, b.fourThree) ||
             !sameCells(a.threeThree, b.threeThree) || a.openThrees != b.openThrees || a.potential != b.potential) {
@@ -262,13 +290,15 @@ static void testJudge(void) {
     putLine(fours, STONE_BLACK, 7, 7, 1, 0, 4);
     CHECK(judge(fours, STONE_BLACK, 7, 7) == GAME_LOSE);
 
-    // 長連
-    Board lines = {0};
-    putLine(lines, STONE_BLACK, 0, 9, 0, 1, 6);
-    putLine(lines, STONE_BLACK, 14, 0, 0, 1, 5);
-    const BitBoard black = makeBitBoard(STONE_BLACK, lines);
-    CHECK(isProhibitedLongLens(&black, 0, 14));
-    CHECK(!isProhibitedLongLens(&black, 14, 0));
+    // 長連は、長連禁が有効なら黒の負け、無効なら勝ち。白はいつでも勝ち
+    for (int stone = STONE_BLACK; stone <= STONE_WHITE; ++stone) {
+        Board lines = {0};
+        putLine(lines, stone, 0, 9, 0, 1, 6);
+        CHECK(judge(lines, stone, 0, 14) == GAME_WIN);
+        check |= CHOLEN;
+        CHECK(judge(lines, stone, 0, 14) == (stone == STONE_BLACK ? GAME_LOSE : GAME_WIN));
+        check &= ~CHOLEN;
+    }
 
     // 行をまたいだ並びは五連ではない
     Board wrapped = {0};
@@ -277,10 +307,38 @@ static void testJudge(void) {
     CHECK(judge(wrapped, STONE_WHITE, 3, 14) == GAME_CONTINUE);
 }
 
+//--- どの禁じ手を選んでも、.libgomoku.cと同じ判定になる
+static void testJudgeMatchesReferee(void) {
+    const int defaultCheck = check;
+    for (check = NOKINJITE; check <= (SANSAN | SHISHI | CHOLEN); ++check) {
+        int mismatches = 0, forbidden = 0;
+        for (int t = 0; t < 40000; ++t) {
+            // 禁じ手が現れやすいように、狭い範囲に黒を多めに置く。範囲は盤の端にも寄せる
+            Board board   = {0};
+            const int top = randomInt(BOARD_SIZE - 6), left = randomInt(BOARD_SIZE - 6);
+            for (int i = 4 + randomInt(12); i > 0; --i) board[top + randomInt(7)][left + randomInt(7)] = STONE_BLACK;
+            for (int i = randomInt(7); i > 0; --i) board[top + randomInt(7)][left + randomInt(7)] = STONE_WHITE;
+
+            const int y = top + randomInt(7), x = left + randomInt(7), stone = 1 + (randomInt(8) == 0);
+            board[y][x]        = STONE_SPACE;
+            const bool banned  = stone == STONE_BLACK && isForbidden(board, x, y) != NOKINJITE;
+            board[y][x]        = stone;
+            const GameSet want = lenCheck(board, x, y) ? GAME_WIN : banned ? GAME_LOSE : GAME_CONTINUE;
+            if (judge(board, stone, y, x) != want) ++mismatches;
+            forbidden += banned;
+        }
+        CHECK(mismatches == 0);
+        CHECK((forbidden > 0) == (check != NOKINJITE));
+    }
+    check = defaultCheck;
+}
+
 //--- 五連になるマスを、1マスずつ置いて調べた結果と比べる
 static void testWinningCells(void) {
     int mismatches = 0;
     for (int t = 0; t < 5000; ++t) {
+        // 半分は長連禁を有効にして調べる
+        check       = SANSAN | SHISHI | (t % 2 ? CHOLEN : 0);
         Board board = {0};
         for (int i = 0; i < 110; ++i) board[randomInt(BOARD_SIZE)][randomInt(BOARD_SIZE)] = 1 + (randomInt(4) == 0);
 
@@ -298,7 +356,82 @@ static void testWinningCells(void) {
             }
         }
     }
+    check = SANSAN | SHISHI;
     CHECK(mismatches == 0);
+}
+
+//--- 四追い
+
+static bool findFourWinOn(Board board, int stone, Move* first) {
+    const BitBoard own = makeBitBoard(stone, board), other = makeBitBoard(3 - stone, board);
+    fourWinReset();
+    return findFourWin(&own, &other, ttHashBoard(board), 100000, first);
+}
+
+// stoneが置けば五連になるマスの数。最後に見つけたマスをcellに入れる
+static int countFiveMoves(Board board, int stone, Move* cell) {
+    int count = 0;
+    for (int y = 0; y < BOARD_SIZE; ++y) {
+        for (int x = 0; x < BOARD_SIZE; ++x) {
+            if (board[y][x] != STONE_SPACE) continue;
+            board[y][x] = stone;
+            if (lenCheck(board, x, y)) {
+                ++count;
+                *cell = (Move){y, x};
+            }
+            board[y][x] = STONE_SPACE;
+        }
+    }
+    return count;
+}
+
+// 見つけた手順を.libgomoku.cの判定で最後まで打ち、本当に勝てることを確かめる。打った四の数を返す(失敗なら-1)
+static int replayFourWin(Board board, int stone, Move move) {
+    for (int fours = 0; fours < CELL_COUNT; ++fours) {
+        Move point = {-1, -1};
+        if (board[move.y][move.x] != STONE_SPACE) return -1;
+        if (stone == STONE_BLACK && isForbidden(board, move.x, move.y) != NOKINJITE) return -1;
+        board[move.y][move.x] = stone;
+        if (lenCheck(board, move.x, move.y)) return fours;
+
+        // 相手に五連を許さず、自分が次に五連にできること
+        if (countFiveMoves(board, 3 - stone, &point) > 0) return -1;
+        const int points = countFiveMoves(board, stone, &point);
+        if (points == 0) return -1;
+        if (points >= 2) return fours + 1;
+        if (stone == STONE_WHITE && isForbidden(board, point.x, point.y) != NOKINJITE) return fours + 1;
+
+        board[point.y][point.x] = 3 - stone;
+        if (!findFourWinOn(board, stone, &move)) return -1;
+    }
+    return -1;
+}
+
+static void testFourWin(void) {
+    int found = 0, longest = 0, invalid = 0;
+    for (int t = 0; t < 6000; ++t) {
+        check       = t % 8;
+        Board board = {0};
+        for (int i = 0; i < 28; ++i) board[2 + randomInt(11)][2 + randomInt(11)] = 1 + i % 2;
+
+        // すでに五連がある盤面は除く
+        bool finished = false;
+        for (int y = 0; y < BOARD_SIZE; ++y) {
+            for (int x = 0; x < BOARD_SIZE; ++x) finished = finished || lenCheck(board, x, y);
+        }
+        Move first;
+        const int stone = 1 + randomInt(2);
+        if (finished || !findFourWinOn(board, stone, &first)) continue;
+
+        const int fours = replayFourWin(board, stone, first);
+        ++found;
+        if (fours < 0) ++invalid;
+        if (fours > longest) longest = fours;
+    }
+    check = SANSAN | SHISHI;
+    CHECK(invalid == 0);
+    CHECK(found > 500 && longest >= 4);
+    printf("四追い: %d局面で発見、四の最多%d回\n", found, longest);
 }
 
 //--- 制限時間を守る
@@ -351,9 +484,15 @@ int main(void) {
     testEvaluateSymmetry();
     testEvaluateTurn();
     testJudge();
+    testJudgeMatchesReferee();
     testWinningCells();
-    testSearch();
-    testTimeLimit();
+    testFourWin();
+    // 並列化しない場合と、する場合の両方を調べる
+    for (int threads = 1; threads <= 8; threads *= 8) {
+        setSearchThreads(threads);
+        testSearch();
+        testTimeLimit();
+    }
 
     if (failures > 0) {
         fprintf(stderr, "%d件失敗\n", failures);

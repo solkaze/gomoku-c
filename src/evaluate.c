@@ -29,7 +29,6 @@
 //* 読み込んだパターン
 //*====================
 
-static MaskTable fiveMasks;
 static MaskTable fourOpenMasks;
 static MaskTable fourJumpMasks;
 static MaskTable fourCloseMasks;
@@ -37,7 +36,7 @@ static MaskTable threeOpenMasks;
 static MaskTable threeJumpMasks;
 
 bool evaluateInit(void) {
-    return loadMasks("data/five_mask.csv", &fiveMasks) && loadMasks("data/four_open_mask.csv", &fourOpenMasks) &&
+    return loadMasks("data/four_open_mask.csv", &fourOpenMasks) &&
            loadMasks("data/four_jump_mask.csv", &fourJumpMasks) &&
            loadMasks("data/four_close_mask.csv", &fourCloseMasks) &&
            loadMasks("data/three_open_mask.csv", &threeOpenMasks) &&
@@ -48,75 +47,38 @@ bool evaluateInit(void) {
 //* 勝敗判定
 //*====================
 
-// 5連確認
-static bool isFive(const BitBoard* own, int y, int x) {
-    for (int d = 0; d < DIRECTION_COUNT; ++d) {
-        const uint32_t line = extractLine(&own->bits, y, x, DIRECTIONS[d][0], DIRECTIONS[d][1], -4, 5);
-
-        for (int i = 0; i < fiveMasks.count; ++i) {
-            if ((line & fiveMasks.masks[i].range) == fiveMasks.masks[i].stones) return true;
-        }
-    }
-    return false;
-}
-
-// 置いた手が勝ちならWIN、禁じ手ならLOSE (置いた側から見た結果)
-static GameSet judgePut(const BitBoard* own, const BitBoard* other, int y, int x) {
-    const bool isBlack = own->stone == STONE_BLACK;
-
-    // 五連は三三・四四の禁じ手より優先するが、長連禁が有効なら六連以上は五連とみなさない
-    if (PROHIBITED_LONG_LENS && isBlack && isProhibitedLongLens(own, y, x)) return GAME_LOSE;
-    if (isFive(own, y, x)) return GAME_WIN;
-    if (isBlack && isProhibited(own, other, y, x)) return GAME_LOSE;
-
-    return GAME_CONTINUE;
-}
-
 GameSet isWin(const BitBoard* computer, const BitBoard* opponent, Move put) {
-    if (checkBit(computer, put.y, put.x)) return judgePut(computer, opponent, put.y, put.x);
+    const bool isComputerPut = checkBit(computer, put.y, put.x);
+    if (!isComputerPut && !checkBit(opponent, put.y, put.x)) return GAME_CONTINUE;
 
-    if (checkBit(opponent, put.y, put.x)) {
-        switch (judgePut(opponent, computer, put.y, put.x)) {
-            case GAME_WIN:
-                return GAME_LOSE;
-            case GAME_LOSE:
-                return GAME_WIN;
-            case GAME_CONTINUE:
-                break;
-        }
-    }
-
-    return GAME_CONTINUE;
+    const PutResult result =
+        isComputerPut ? judgePut(computer, opponent, put.y, put.x) : judgePut(opponent, computer, put.y, put.x);
+    if (result == PUT_NORMAL) return GAME_CONTINUE;
+    return (result == PUT_FIVE) == isComputerPut ? GAME_WIN : GAME_LOSE;
 }
 
 UInt256 winningCells(const BitBoard* own, UInt256 empty) {
-    UInt256 result = {{0}};
+    const bool exactFive = needsExactFive(own->stone);
+    UInt256 result       = {{0}};
 
     for (int d = 0; d < DIRECTION_COUNT; ++d) {
-        // line[4 + k]は、各マスからkマス先に自分の石があるか
-        UInt256 line[9];
-        line[4] = own->bits;
-        for (int k = 1; k <= 4; ++k) {
-            line[4 + k] = pullNext(line[3 + k], STRIDES[d]);
-            line[4 - k] = pullPrevious(line[5 - k], STRIDES[d]);
+        // line[5 + k]は、各マスからkマス先に自分の石があるか
+        UInt256 line[11];
+        line[5] = own->bits;
+        for (int k = 1; k <= 5; ++k) {
+            line[5 + k] = pullNext(line[4 + k], STRIDES[d]);
+            line[5 - k] = pullPrevious(line[6 - k], STRIDES[d]);
         }
 
         // 自分を含む5マスのうち、残りの4マスがすべて自分の石ならよい
-        for (int start = 0; start < 5; ++start) {
+        for (int start = 1; start <= 5; ++start) {
             UInt256 matched = empty;
             for (int k = start; k < start + 5; ++k) {
-                if (k != 4) matched = u256And(matched, line[k]);
+                if (k != 5) matched = u256And(matched, line[k]);
             }
+            // 両隣にも石があれば長連になる
+            if (exactFive) matched = u256AndNot(matched, u256Or(line[start - 1], line[start + 5]));
             result = u256Or(result, matched);
-        }
-    }
-
-    // 長連禁が有効なら、黒の六連以上は勝ちにならない
-    if (PROHIBITED_LONG_LENS && own->stone == STONE_BLACK) {
-        for (int y = 0; y < BOARD_SIZE; ++y) {
-            for (int x = 0; x < BOARD_SIZE; ++x) {
-                if (isProhibitedLongLens(own, y, x)) u256Reset(&result, cellIndex(y, x));
-            }
         }
     }
     return result;
@@ -210,7 +172,7 @@ static inline void fullAdder(UInt256 a, UInt256 b, UInt256 c, UInt256* sum, UInt
     *carry           = u256Or(u256And(a, b), u256And(ab, c));
 }
 
-Shape analyzeShape(UInt256 own, UInt256 empty) {
+Shape analyzeShape(UInt256 own, UInt256 empty, bool exactFive) {
     Shape shape     = {0};
     UInt256 anyFour = {{0}}, anyThree = {{0}};
 
@@ -227,6 +189,14 @@ Shape analyzeShape(UInt256 own, UInt256 empty) {
         }
         for (int k = 0; k < 6; ++k) freeAt[k] = u256Or(ownAt[k], emptyAt[k]);
 
+        // 長連が五にならないときは、隣に自分の石がある5マス・6マスを除く
+        UInt256 allowed5 = BOARD_MASK, allowed6 = BOARD_MASK;
+        if (exactFive) {
+            const UInt256 before = pullPrevious(own, stride);
+            allowed5             = u256AndNot(BOARD_MASK, u256Or(before, ownAt[5]));
+            allowed6             = u256AndNot(BOARD_MASK, u256Or(before, pullNext(ownAt[5], stride)));
+        }
+
         // 中の4マス(1～4)の石を数える
         UInt256 sum, carry1, ones, carry2;
         fullAdder(ownAt[1], ownAt[2], ownAt[3], &sum, &carry1);
@@ -236,7 +206,7 @@ Shape analyzeShape(UInt256 own, UInt256 empty) {
         const UInt256 innerFree = u256And(u256And(freeAt[1], freeAt[2]), u256And(freeAt[3], freeAt[4]));
 
         // 両端が空いた6マスの中に石が3つあれば三、2つあれば三の手前
-        const UInt256 open       = u256And(innerFree, u256And(emptyAt[0], emptyAt[5]));
+        const UInt256 open       = u256And(u256And(innerFree, allowed6), u256And(emptyAt[0], emptyAt[5]));
         const UInt256 openThrees = u256And(open, u256And(innerTwos, ones));
         const UInt256 openTwos   = u256And(open, u256AndNot(innerTwos, ones));
 
@@ -246,7 +216,7 @@ Shape analyzeShape(UInt256 own, UInt256 empty) {
         const UInt256 carry3     = u256And(ones, ownAt[0]);
         const UInt256 twos5      = u256Xor(innerTwos, carry3);
         const UInt256 fours5     = u256Or(innerFours, u256And(innerTwos, carry3));
-        const UInt256 free5      = u256And(innerFree, freeAt[0]);
+        const UInt256 free5      = u256And(u256And(innerFree, allowed5), freeAt[0]);
         const UInt256 count4     = u256And(free5, u256AndNot(fours5, ones5));
         const UInt256 count3     = u256And(free5, u256And(twos5, ones5));
         const UInt256 count2     = u256And(free5, u256AndNot(twos5, ones5));
@@ -272,21 +242,27 @@ Shape analyzeShape(UInt256 own, UInt256 empty) {
     return shape;
 }
 
+static bool isBannedFor(int stone, int rule) {
+    return stone == STONE_BLACK && (check & rule);
+}
+
 // 次に打つ側(own)から見た点数
 static int evaluateTurn(const BitBoard* own, const BitBoard* other) {
     const UInt256 empty = emptyCells(own, other);
 
-    const Shape mine = analyzeShape(own->bits, empty);
+    const Shape mine = analyzeShape(own->bits, empty, needsExactFive(own->stone));
     if (!u256IsZero(mine.five)) return SCORE_FIVE;
 
-    const Shape theirs    = analyzeShape(other->bits, empty);
+    const Shape theirs    = analyzeShape(other->bits, empty, needsExactFive(other->stone));
     const int mustDefends = u256Count(theirs.five);
     if (mustDefends >= 2) return -SCORE_FIVE;  // 一度に1か所しか止められない
 
-    // 四四と三三は、黒では禁じ手なので狙えない
-    const bool isWhite      = own->stone == STONE_WHITE;
-    const UInt256 myFork    = isWhite ? u256Or(mine.fourThree, mine.fourFour) : mine.fourThree;
-    const UInt256 theirFork = isWhite ? theirs.fourThree : u256Or(theirs.fourThree, theirs.fourFour);
+    // 黒は、禁じ手になっている四四や三三を狙えない
+    const bool canFourFour   = !isBannedFor(own->stone, SHISHI);
+    const bool canThreeThree = !isBannedFor(own->stone, SANSAN);
+    const UInt256 myFork     = canFourFour ? u256Or(mine.fourThree, mine.fourFour) : mine.fourThree;
+    const UInt256 theirFork =
+        isBannedFor(other->stone, SHISHI) ? theirs.fourThree : u256Or(theirs.fourThree, theirs.fourFour);
 
     const int potential = mine.potential - theirs.potential;
 
@@ -305,7 +281,7 @@ static int evaluateTurn(const BitBoard* own, const BitBoard* other) {
     if (!u256IsZero(myFork)) return score + SCORE_FORK;
     if (theirs.openThrees >= 2) return score - (u256IsZero(mine.four) ? SCORE_FORK : SCORE_DOUBLE_THREE);
     if (theirs.openThrees == 1) return score - SCORE_THREAT;
-    if (isWhite && !u256IsZero(mine.threeThree)) return score + SCORE_DOUBLE_THREE;
+    if (canThreeThree && !u256IsZero(mine.threeThree)) return score + SCORE_DOUBLE_THREE;
     if (!u256IsZero(theirFork)) return score - SCORE_THREAT;
     return score;
 }

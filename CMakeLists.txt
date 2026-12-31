@@ -15,6 +15,7 @@ set(SRC
   src/bit_board.c
   src/csv_data.c
   src/evaluate.c
+  src/four_win.c
   src/gomoku_ai.c
   src/gomoku.c
   src/prohibit.c
@@ -26,6 +27,7 @@ set(HEADERS
   include/bit_board.h
   include/csv_data.h
   include/evaluate.h
+  include/four_win.h
   include/gomoku_ai.h
   include/gomoku.h
   include/prohibit.h
@@ -47,6 +49,11 @@ endif()
 # インクルードディレクトリを指定
 target_include_directories(gomoku PRIVATE ${Curses_INCLUDE_DIRS} include)
 
+# 並列探索に使うスレッド
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(gomoku PRIVATE Threads::Threads)
+
 # データフォルダのパス
 set(DATA_DIR ${CMAKE_SOURCE_DIR}/data)
 
@@ -59,9 +66,10 @@ add_custom_command(
 # テスト (ctest で実行)
 enable_testing()
 set(TEST_SRC ${SRC})
-list(REMOVE_ITEM TEST_SRC src/gomoku.c src/.libgomoku.c)
+list(REMOVE_ITEM TEST_SRC src/gomoku.c)
 add_executable(test_ai test/test_ai.c ${TEST_SRC})
 target_include_directories(test_ai PRIVATE include)
+target_link_libraries(test_ai PRIVATE Threads::Threads)
 target_compile_options(test_ai PRIVATE -Wall -Wextra -O3)
 if(GOMOKU_NATIVE)
   target_compile_options(test_ai PRIVATE -march=native)

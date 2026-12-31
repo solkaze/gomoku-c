@@ -15,6 +15,9 @@
 // 1手の制限時間(ミリ秒)
 #define TIME_LIMIT_MS 3000
 
+// 探索に使うスレッド数。0ならCPUの数に合わせ、1なら並列化しない
+#define SEARCH_THREADS 0
+
 // 盤面のマスの数
 #define CELL_COUNT (BOARD_SIZE * BOARD_SIZE)
 

@@ -30,7 +30,8 @@ typedef struct {
     int potential;       // 将来五連になりうる並びの点数
 } Shape;
 
-Shape analyzeShape(UInt256 own, UInt256 empty);
+// exactFiveがtrueなら、ちょうど5つの連続だけを五とする
+Shape analyzeShape(UInt256 own, UInt256 empty, bool exactFive);
 
 // 次に打つ側を考慮した、computerから見た点数
 int evaluate(const BitBoard* computer, const BitBoard* opponent, bool isComputerTurn);

@@ -10,7 +10,8 @@
 
 bool aiInit(void) {
     ttInit();
-    return evaluateInit() && prohibitInit();
+    prohibitInit();
+    return evaluateInit();
 }
 
 // 最適解探索
