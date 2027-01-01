@@ -22,6 +22,9 @@ static _Thread_local FailedEntry failed[1 << FAILED_BITS];
 
 static _Thread_local int nodesLeft;
 
+// 最後に見つけた勝ちの手順で、自分と相手が使うマス
+static _Thread_local UInt256 lineCells;
+
 void fourWinReset(void) {
     memset(failed, 0, sizeof failed);
 }
@@ -52,6 +55,7 @@ static bool winsWithFour(BitBoard* own, BitBoard* other, uint64_t key, int fours
         UInt256 points  = winningCells(own, emptyCells(own, other));
         const int count = u256Count(points);
 
+        const UInt256 pointCells = points;
         if (count >= 2) {
             wins = true;  // 一度に1か所しか止められない
         } else if (count == 1) {
@@ -68,6 +72,11 @@ static bool winsWithFour(BitBoard* own, BitBoard* other, uint64_t key, int fours
             }
             removeBit(other, block.y, block.x);
         }
+
+        if (wins) {
+            lineCells = u256Or(lineCells, pointCells);
+            u256Set(&lineCells, cellIndex(move.y, move.x));
+        }
     }
 
     removeBit(own, move.y, move.x);
@@ -81,6 +90,7 @@ static bool search(BitBoard* own, BitBoard* other, uint64_t key, int foursLeft, 
     Shape shape         = analyzeShape(own->bits, empty, needsExactFive(own->stone));
     if (!u256IsZero(shape.five)) {
         *first = cellMove(popCell(&shape.five));
+        u256Set(&lineCells, cellIndex(first->y, first->x));
         return true;
     }
     if (foursLeft == 0 || u256IsZero(shape.four)) return false;
@@ -114,5 +124,10 @@ static bool search(BitBoard* own, BitBoard* other, uint64_t key, int foursLeft, 
 bool findFourWin(const BitBoard* own, const BitBoard* other, uint64_t key, int maxNodes, Move* first) {
     BitBoard ownCopy = *own, otherCopy = *other;
     nodesLeft = maxNodes;
+    lineCells = (UInt256){{0}};
     return search(&ownCopy, &otherCopy, key, MAX_FOURS, first);
+}
+
+UInt256 fourWinCells(void) {
+    return lineCells;
 }

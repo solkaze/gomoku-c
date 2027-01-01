@@ -15,6 +15,9 @@
 // 1手の制限時間(ミリ秒)
 #define TIME_LIMIT_MS 3000
 
+// 最善手が悪いと分かって代わりを探すとき、制限時間の何%まで延ばすか。100なら延ばさない
+#define EXTENDED_TIME_PERCENT 150
+
 // 探索に使うスレッド数。0ならCPUの数に合わせ、1なら並列化しない
 #define SEARCH_THREADS 0
 

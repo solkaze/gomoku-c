@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include "evaluate.h"
 #include "four_win.h"
 #include "prohibit.h"
+#include "threat_win.h"
 #include "zobrist_hash.h"
 
 typedef struct {
@@ -35,12 +37,26 @@ static bool searchOrderReady = false;
 //* 制限時間
 //*====================
 
+#define BOARD_BITS 256
+
 // 時刻を確認する間隔(局面数)
 #define TIME_CHECK_INTERVAL 64
 
-static long long deadlineMs;       // 0なら無制限
-static atomic_bool stopRequested;  // 全スレッドへの中断の合図。trueになったら、探索中の値は信用できない
+static long long startMs;
+static long long deadlineMs;        // 通常の期限。0なら無制限
+static long long hardDeadlineMs;    // 延長したときの期限
+static atomic_bool needsMoreTime;   // 最善手が悪いと分かり、代わりの手を探している間だけtrue
+static atomic_bool stopRequested;   // 全スレッドへの中断の合図。trueになったら、探索中の値は信用できない
 static _Thread_local int nodesUntilTimeCheck;
+
+// 打つと相手に必勝手順がある最初の手。追い詰め探索が見つけて記録する
+static atomic_bool refuted[BOARD_BITS];
+static atomic_int refutedCount;
+static atomic_int lastRefuted;  // 最後に見つけた(負かすのが最も難しかった)手のマス
+
+// このスレッドが調べている最初の手。途中で負けと分かれば、その手の探索だけをやめる
+static _Thread_local int watchedCell = NO_CELL;
+static _Thread_local bool abandoned;
 
 static long long nowMs(void) {
     struct timespec now;
@@ -48,8 +64,16 @@ static long long nowMs(void) {
     return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
 }
 
-static bool isStopped(void) {
+static bool isRefuted(Move move) {
+    return atomic_load_explicit(&refuted[cellIndex(move.y, move.x)], memory_order_relaxed);
+}
+
+static bool isStopRequested(void) {
     return atomic_load_explicit(&stopRequested, memory_order_relaxed);
+}
+
+static bool isStopped(void) {
+    return abandoned || isStopRequested();
 }
 
 static void requestStop(void) {
@@ -57,9 +81,15 @@ static void requestStop(void) {
 }
 
 static bool checkStop(void) {
-    if (deadlineMs != 0 && --nodesUntilTimeCheck <= 0) {
+    if (--nodesUntilTimeCheck <= 0) {
         nodesUntilTimeCheck = TIME_CHECK_INTERVAL;
-        if (nowMs() >= deadlineMs) requestStop();
+        if (deadlineMs != 0) {
+            const long long now = nowMs();
+            if (now >= hardDeadlineMs || (now >= deadlineMs && !atomic_load(&needsMoreTime))) requestStop();
+        }
+        if (watchedCell != NO_CELL && atomic_load_explicit(&refuted[watchedCell], memory_order_relaxed)) {
+            abandoned = true;
+        }
     }
     return isStopped();
 }
@@ -69,7 +99,6 @@ static bool checkStop(void) {
 //*====================
 // 枝刈りを起こした手は別の局面でも有効なことが多いので、先に調べる。記録はスレッドごとに持つ
 
-#define BOARD_BITS 256
 #define KILLER_COUNT 2
 #define HISTORY_LIMIT 1000000
 
@@ -319,18 +348,45 @@ static int alphaBeta(Position* pos, int depth, int alpha, int beta, bool isMaxim
     return bestEval;
 }
 
+// 最善手の評価値がこれより大きく下がったら、代わりの手を探すために時間を延ばす
+#define SCORE_DROP 400
+
 // 中断されたら、それまでに調べ終えた手の中の最善を返す。1手も終わっていなければscoreは-INF
-static SearchResult searchBestMoveAtDepth(Position* pos, const MoveList* list, int depth) {
+// watchesDropがtrueなら、最善の評価値がexpectedより大きく下がっている間は制限時間を延ばす
+static SearchResult searchBestMoveAtDepth(Position* pos, const MoveList* list, int depth, bool watchesDrop,
+                                          int expected) {
     SearchResult best = {list->moves[0], -INF};
+    bool isFirst      = true;
 
-    for (int i = 0; i < list->count; ++i) {
+    for (int i = 0; i < list->count && !isStopRequested(); ++i) {
         const Move move = list->moves[i];
+        if (isRefuted(move)) continue;
 
-        const int score = searchMove(pos, &pos->computer, move, depth, best.score, INF, true, i == 0, 0);
-        if (isStopped()) break;
+        watchedCell     = cellIndex(move.y, move.x);
+        const int score = searchMove(pos, &pos->computer, move, depth, best.score, INF, true, isFirst, 0);
+        watchedCell     = NO_CELL;
+        const bool lost = abandoned;
+        abandoned       = false;
+        if (isStopRequested()) break;
+        if (lost) {
+            if (watchesDrop) atomic_store(&needsMoreTime, true);
+            continue;
+        }
 
+        isFirst = false;
         if (score > best.score) best = (SearchResult){move, score};
+
+        // 調べている間に最善手が負けと分かったら、初めからやり直す。同じ局面は置換表ですぐ終わる
+        if (isRefuted(best.move)) {
+            best    = (SearchResult){list->moves[0], -INF};
+            isFirst = true;
+            i       = -1;
+            if (watchesDrop) atomic_store(&needsMoreTime, true);
+            continue;
+        }
+        if (watchesDrop) atomic_store(&needsMoreTime, (long long)best.score < (long long)expected - SCORE_DROP);
     }
+    if (watchesDrop && !isStopRequested()) atomic_store(&needsMoreTime, false);
     return best;
 }
 
@@ -356,12 +412,15 @@ typedef struct {
     int id;  // 0は呼び出し元のスレッド
     int maxDepth;
     int completedDepth;  // 最後まで読み終えた深さ
+    bool verifies;       // 追い詰めの確認も自分で行うか
     Position pos;
     MoveList list;
     SearchResult best;
 } Worker;
 
 static Worker workers[MAX_THREADS];
+static atomic_int focusCell;     // 今の最善手のマス。追い詰め探索が優先して確かめる
+static long long focusSinceMs;   // focusCellが今のマスになった時刻。メインのスレッドだけが使う
 static int requestedThreads = SEARCH_THREADS;
 
 void setSearchThreads(int count) {
@@ -380,9 +439,131 @@ static void rotateMoves(MoveList* list, int offset) {
     for (int i = 0; i < others; ++i) list->moves[1 + i] = original.moves[1 + (i + offset) % others];
 }
 
+//*====================
+//* 追い詰めの確認
+//*====================
+// 自分に追い詰めの勝ちがあるかと、打とうとする手が相手の追い詰めを許さないかを、通常の探索と並行して調べる
+
+#define THREAT_MAX_DEPTH 16
+
+// 専用のスレッドがないとき、この深さから最善手を確かめる
+#define VERIFY_FROM_DEPTH 3
+
+// 追い詰め探索だけを行うスレッドの割合と、それに必要なスレッド数
+#define THREAT_THREAD_DIVISOR 4
+#define THREAT_THREADS_FROM 4
+
+// 制限時間のうち、自分の勝ちを探す時間と、専用のスレッドがないときに最善手を確かめる時間の上限(%)
+#define OWN_THREAT_PERCENT 40
+#define OWN_THREAT_PERCENT_SINGLE 8
+#define VERIFY_PERCENT_SINGLE 6
+
+// 最後に選んだ手を、打つ前に確かめる時間の上限(%)
+#define VERIFY_PERCENT_FINAL 10
+
+typedef struct {
+    bool findsOwnWin;  // 最初に自分の勝ちを探すか
+    bool followsBest;  // 常に今の最善手を優先して確かめるか
+    Position pos;
+    MoveList list;
+} ThreatWorker;
+
+static ThreatWorker threatWorkers[MAX_THREADS];
+static atomic_int nextTask;            // 候補手を浅い順に分担するための番号
+static atomic_int ownThreatWin;        // 自分の追い詰めの最初の手。なければNO_CELL
+static _Thread_local long long sliceEndMs;  // このスレッドが今の確認をやめる時刻
+static _Thread_local bool sliceFollows;     // 最善手がsliceFocusから変わったらやめるか
+static _Thread_local int sliceFocus;
+
+static bool sliceEnded(void) {
+    return isStopRequested() || (sliceFollows && atomic_load(&focusCell) != sliceFocus) ||
+           nowMs() >= sliceEndMs;
+}
+
+static void findOwnThreatWin(const Position* pos, long long endMs) {
+    sliceEndMs   = endMs;
+    sliceFollows = false;
+    for (int depth = 1; depth <= THREAT_MAX_DEPTH; ++depth) {
+        Move first;
+        const ThreatResult result =
+            findThreatWin(&pos->computer, &pos->opponent, pos->hashKey, depth, sliceEnded, &first);
+        if (result == THREAT_WIN) {
+            atomic_store(&ownThreatWin, cellIndex(first.y, first.x));
+            requestStop();
+        }
+        if (result != THREAT_NONE) return;
+    }
+}
+
+// moveに打つと相手が追い詰めで勝てるなら、その手を候補から外す
+static ThreatResult verifyMove(const Position* pos, Move move, int depth) {
+    if (isRefuted(move)) return THREAT_WIN;
+
+    Position after = *pos;
+    putStone(&after, &after.computer, move);
+    Move first;
+    const bool isForbidden    = judgePut(&after.computer, &after.opponent, move.y, move.x) == PUT_FORBIDDEN;
+    const ThreatResult result = isForbidden ? THREAT_WIN
+                                            : findThreatWin(&after.opponent, &after.computer, after.hashKey, depth,
+                                                            sliceEnded, &first);
+    if (result == THREAT_WIN) {
+        const int cell = cellIndex(move.y, move.x);
+        if (!isForbidden) {
+            atomic_store(&lastRefuted, cell);
+            ttStore(after.hashKey, MAX_DEPTH, -SCORE_FIVE, BOUND_EXACT, cellIndex(first.y, first.x));
+        }
+        if (!atomic_exchange(&refuted[cell], true)) atomic_fetch_add(&refutedCount, 1);
+    }
+    return result;
+}
+
+static void verifyDeeper(const Position* pos, Move move, int depth) {
+    while (depth <= THREAT_MAX_DEPTH && verifyMove(pos, move, depth) == THREAT_NONE) ++depth;
+}
+
+static void* runThreatWorker(void* argument) {
+    const ThreatWorker* worker = argument;
+    const int count            = worker->list.count;
+    fourWinReset();
+
+    if (worker->findsOwnWin) {
+        findOwnThreatWin(&worker->pos, startMs + (deadlineMs - startMs) * OWN_THREAT_PERCENT / 100);
+    }
+
+    sliceEndMs    = hardDeadlineMs;
+    sliceFollows  = worker->followsBest;
+    int lastFocus = NO_CELL;
+    while (!isStopRequested()) {
+        sliceFocus = atomic_load(&focusCell);
+        if (worker->followsBest && sliceFocus != lastFocus) {
+            const int focus = lastFocus = sliceFocus;
+            verifyDeeper(&worker->pos, (Move){focus / ROW_STRIDE, focus % ROW_STRIDE}, 1);
+            continue;
+        }
+
+        // 残りは、すべての候補手を浅い方から順に確かめる
+        const int task = atomic_fetch_add(&nextTask, 1), depth = task / count + 1;
+        if (depth > THREAT_MAX_DEPTH) {
+            if (!worker->followsBest) break;
+            nanosleep(&(struct timespec){0, 1000000}, NULL);
+            continue;
+        }
+        verifyMove(&worker->pos, worker->list.moves[task % count], depth);
+    }
+    return NULL;
+}
+
+// 専用のスレッドがないときに、決まった時間だけ最善手を確かめる
+static void verifyInSlice(const Position* pos, Move move, int percent) {
+    sliceEndMs = nowMs() + (deadlineMs - startMs) * percent / 100;
+    if (sliceEndMs > hardDeadlineMs) sliceEndMs = hardDeadlineMs;
+    sliceFollows = false;
+    verifyDeeper(pos, move, 1);
+}
+
 static void printDepthResult(const Worker* worker, int depth) {
     printf("----------\n");
-    printf("探索深度: %d%s\n", depth + 1, isStopped() ? " (中断)" : "");
+    printf("探索深度: %d%s\n", depth + 1, isStopRequested() ? " (中断)" : "");
     printf("深度 %d の最適手: %d, %d\n", depth + 1, worker->best.move.x, worker->best.move.y);
     printf("評価値: %d\n", worker->best.score);
     printf("----------\n");
@@ -397,53 +578,156 @@ static void* runWorker(void* argument) {
     fourWinReset();
     if (!isMain) rotateMoves(&worker->list, worker->id);
 
+    if (worker->verifies) {
+        findOwnThreatWin(&worker->pos, startMs + (deadlineMs - startMs) * OWN_THREAT_PERCENT_SINGLE / 100);
+    }
+
+    // 評価値は読む深さの偶奇で大きく変わるので、下がったかどうかは2つ前の深さと比べる
+    int scores[2] = {-INF, -INF};
+
+    bool verified[BOARD_BITS] = {false};  // 自分で確かめ終えた手。同じ手に何度も時間を使わない
+
     // 半分のスレッドは1手深い所から始める
-    for (int depth = worker->id % 2; depth < worker->maxDepth; ++depth) {
+    for (int depth = worker->id % 2; depth < worker->maxDepth && !isStopRequested(); ++depth) {
         // 深さごとの最適手を、前回の最適手から順に探索
         moveToFront(&worker->list, worker->best.move);
-        const SearchResult result = searchBestMoveAtDepth(&worker->pos, &worker->list, depth);
+        const SearchResult result =
+            searchBestMoveAtDepth(&worker->pos, &worker->list, depth, isMain && deadlineMs != 0, scores[depth % 2]);
         if (result.score != -INF) worker->best = result;
-        if (!isStopped()) worker->completedDepth = depth + 1;
+        if (!isStopRequested()) {
+            worker->completedDepth = depth + 1;
+            scores[depth % 2]      = worker->best.score;
+        }
+        if (isMain) {
+            const int cell = cellIndex(worker->best.move.y, worker->best.move.x);
+            if (atomic_exchange(&focusCell, cell) != cell) focusSinceMs = nowMs();
+        }
 
         // 深さごとの結果を表示（デバッグ用）
         if (isMain) printDepthResult(worker, depth);
 
+        // どう打っても負けるなら、それ以上読まない
+        if (atomic_load(&refutedCount) >= worker->list.count) break;
+
+        // 時間切れのときも、最後に選んだ手だけは確かめる
+        const int bestCell = cellIndex(worker->best.move.y, worker->best.move.x);
+        if (worker->verifies && depth >= VERIFY_FROM_DEPTH && abs(worker->best.score) < SCORE_FIVE &&
+            !verified[bestCell]) {
+            verified[bestCell]    = true;
+            const bool wasStopped = isStopRequested();
+            atomic_store(&stopRequested, false);
+            verifyInSlice(&worker->pos, worker->best.move, VERIFY_PERCENT_SINGLE);
+            if (wasStopped && !isRefuted(worker->best.move)) requestStop();
+        }
+
+        // 最善手が負けと分かったら、その手を外して同じ深さを読み直す
+        if (isRefuted(worker->best.move) && !isStopRequested()) {
+            if (isMain && deadlineMs != 0) atomic_store(&needsMoreTime, true);
+            --depth;
+            continue;
+        }
+
         // 勝ちが見つかれば全スレッドを止める。負けが確定したときも、それ以上読まない
         if (worker->best.score >= SCORE_FIVE) requestStop();
-        if (isStopped() || worker->best.score <= -SCORE_FIVE) break;
+        if (worker->best.score <= -SCORE_FIVE) break;
     }
 
     if (isMain) requestStop();
     return NULL;
 }
 
+// 追い詰め探索が、moveを十分な時間をかけて確かめ終えているか
+static bool isVerified(Move move) {
+    return atomic_load(&focusCell) == cellIndex(move.y, move.x) &&
+           nowMs() - focusSinceMs >= (deadlineMs - startMs) * VERIFY_PERCENT_FINAL / 100;
+}
+
+// 最も信頼できる結果を持つスレッドを選ぶ。どのスレッドの手も負けと分かっていればNULL
+static const Worker* chooseWorker(int count) {
+    // 勝ちを見つけたスレッドを優先し、なければ最も深く読み終えたスレッドに従う。負けと分かった手は選ばない
+    const Worker* chosen = NULL;
+    for (int i = 0; i < count; ++i) {
+        if (isRefuted(workers[i].best.move)) continue;
+        if (chosen == NULL) {
+            chosen = &workers[i];
+            continue;
+        }
+        const bool wins = workers[i].best.score >= SCORE_FIVE, chosenWins = chosen->best.score >= SCORE_FIVE;
+        if (wins != chosenWins ? wins : workers[i].completedDepth > chosen->completedDepth) chosen = &workers[i];
+    }
+    return chosen;
+}
+
 // 全スレッドで探索し、最も信頼できる結果を返す
 static SearchResult searchInParallel(const Position* pos, const MoveList* list, int maxDepth) {
-    pthread_t threads[MAX_THREADS];
-    const int wanted = maxDepth > 1 ? threadCount() : 1;
-    int started      = 1;
+    pthread_t threads[MAX_THREADS], threatThreads[MAX_THREADS];
+    const int total = maxDepth > 1 ? threadCount() : 1;
+    int started = 1, threatStarted = 0;
+
+    // 追い詰めの確認は終わる時刻が決まっていないので、制限時間があるときだけ行う
+    const bool usesThreats = maxDepth > 1 && deadlineMs != 0;
+    const int threatWanted = usesThreats && total >= THREAT_THREADS_FROM ? total / THREAT_THREAD_DIVISOR : 0;
+    const int wanted       = total - threatWanted;
+
+    for (int i = 0; i < threatWanted; ++i) {
+        threatWorkers[i] = (ThreatWorker){i == 0, i == threatWanted - 1, *pos, *list};
+        if (pthread_create(&threatThreads[i], NULL, runThreatWorker, &threatWorkers[i]) != 0) break;
+        ++threatStarted;
+    }
 
     for (int i = 0; i < wanted; ++i) {
-        workers[i] = (Worker){i, maxDepth, 0, *pos, *list, {list->moves[0], -INF}};
+        workers[i] = (Worker){.id       = i,
+                              .maxDepth = maxDepth,
+                              .verifies = i == 0 && usesThreats && threatStarted == 0,
+                              .pos      = *pos,
+                              .list     = *list,
+                              .best     = {list->moves[0], -INF}};
     }
     // スレッドを作れなければ、作れた数だけで続ける
     while (started < wanted && pthread_create(&threads[started], NULL, runWorker, &workers[started]) == 0) ++started;
     runWorker(&workers[0]);
     for (int i = 1; i < started; ++i) pthread_join(threads[i], NULL);
+    for (int i = 0; i < threatStarted; ++i) pthread_join(threatThreads[i], NULL);
 
-    // 勝ちを見つけたスレッドを優先し、なければ最も深く読み終えたスレッドに従う
-    const Worker* chosen = &workers[0];
-    for (int i = 1; i < started; ++i) {
-        const bool wins = workers[i].best.score >= SCORE_FIVE, chosenWins = chosen->best.score >= SCORE_FIVE;
-        if (wins != chosenWins ? wins : workers[i].completedDepth > chosen->completedDepth) chosen = &workers[i];
+    const int winCell = atomic_load(&ownThreatWin);
+    if (winCell != NO_CELL) {
+        printf("==追い詰めで勝ち==\n");
+        return (SearchResult){{winCell / ROW_STRIDE, winCell % ROW_STRIDE}, SCORE_FIVE};
     }
-    return chosen->best;
+
+    const Worker* chosen = chooseWorker(started);
+    while (chosen != NULL && threatStarted > 0 && abs(chosen->best.score) < SCORE_FIVE && !isVerified(chosen->best.move)) {
+        atomic_store(&stopRequested, false);
+        verifyInSlice(pos, chosen->best.move, VERIFY_PERCENT_FINAL);
+        requestStop();
+        if (!isRefuted(chosen->best.move)) break;
+        chosen = chooseWorker(started);
+    }
+    if (chosen != NULL) return chosen->best;
+
+    // どのスレッドの手も負けなら、まだ負けと分かっていない手を選ぶ
+    for (int i = 0; i < list->count; ++i) {
+        if (!isRefuted(workers[0].list.moves[i])) return (SearchResult){workers[0].list.moves[i], -SCORE_FIVE + 1};
+    }
+    // すべて負けなら、負かすのが最も難しかった手で粘る
+    const int cell = atomic_load(&lastRefuted);
+    if (cell == NO_CELL) return workers[0].best;
+    return (SearchResult){{cell / ROW_STRIDE, cell % ROW_STRIDE}, -SCORE_FIVE};
 }
 
 SearchResult iterativeDeepening(int board[][BOARD_SIZE], int comStone, int oppStone, int maxDepth, int timeLimitMs) {
     if (maxDepth > MAX_DEPTH) maxDepth = MAX_DEPTH;
     atomic_store(&stopRequested, false);
-    deadlineMs = timeLimitMs > 0 ? nowMs() + timeLimitMs : 0;
+    startMs        = nowMs();
+    deadlineMs     = timeLimitMs > 0 ? startMs + timeLimitMs : 0;
+    hardDeadlineMs = startMs + timeLimitMs * (long long)EXTENDED_TIME_PERCENT / 100;
+    atomic_store(&needsMoreTime, false);
+    for (int i = 0; i < BOARD_BITS; ++i) atomic_store(&refuted[i], false);
+    atomic_store(&refutedCount, 0);
+    atomic_store(&lastRefuted, NO_CELL);
+    atomic_store(&focusCell, NO_CELL);
+    atomic_store(&nextTask, 0);
+    atomic_store(&ownThreatWin, NO_CELL);
 
     ttNewSearch();
     fourWinReset();

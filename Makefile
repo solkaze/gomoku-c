@@ -54,6 +54,7 @@ SRCS := \
   $(SRC_DIR)/gomoku_ai.c \
   $(SRC_DIR)/gomoku.c \
   $(SRC_DIR)/prohibit.c \
+  $(SRC_DIR)/threat_win.c \
   $(SRC_DIR)/zobrist_hash.c
 
 # Object & dep files live under build/ mirroring src/ tree

@@ -1,3 +1,6 @@
+// clock_gettimeを使う
+#define _POSIX_C_SOURCE 199309L
+
 // AI本体(src/)をリンクして検証するテスト。リポジトリの直下で make test を実行する
 #include <stdio.h>
 #include <string.h>
@@ -7,6 +10,7 @@
 #include "evaluate.h"
 #include "four_win.h"
 #include "prohibit.h"
+#include "threat_win.h"
 #include "zobrist_hash.h"
 
 // gomoku.cの代わりに定義する
@@ -436,6 +440,91 @@ static void testFourWin(void) {
     printf("四追い: %d局面で発見、四の最多%d回\n", found, longest);
 }
 
+//--- 追い詰め
+
+static bool neverStop(void) {
+    return false;
+}
+
+static ThreatResult findThreatWinOn(Board board, int stone, int maxDepth, Move* first) {
+    const BitBoard own = makeBitBoard(stone, board), other = makeBitBoard(3 - stone, board);
+    fourWinReset();
+    for (int depth = 0; depth <= maxDepth; ++depth) {
+        if (findThreatWin(&own, &other, ttHashBoard(board), depth, neverStop, first) == THREAT_WIN) return THREAT_WIN;
+    }
+    return THREAT_NONE;
+}
+
+// 見つけた勝ちを、相手に適当な受けを打たせて最後まで打ち、審判の判定で確かめる
+static bool replayThreatWin(Board board, int stone, int maxDepth, Move move) {
+    for (int turn = 0; turn < CELL_COUNT; ++turn) {
+        if (board[move.y][move.x] != STONE_SPACE) return false;
+        if (stone == STONE_BLACK && isForbidden(board, move.x, move.y) != NOKINJITE) return false;
+        board[move.y][move.x] = stone;
+        if (lenCheck(board, move.x, move.y)) return true;
+
+        // 相手は、五連があれば打ち、自分の五連を止められるなら止め、なければ適当な場所に打つ
+        Move reply = {-1, -1};
+        if (countFiveMoves(board, 3 - stone, &reply) > 0) return false;
+        if (countFiveMoves(board, stone, &reply) == 0) {
+            do {
+                reply = (Move){randomInt(BOARD_SIZE), randomInt(BOARD_SIZE)};
+            } while (board[reply.y][reply.x] != STONE_SPACE);
+        }
+        if (stone == STONE_WHITE && isForbidden(board, reply.x, reply.y) != NOKINJITE) return true;
+        board[reply.y][reply.x] = 3 - stone;
+        if (findThreatWinOn(board, stone, maxDepth, &move) != THREAT_WIN) return false;
+    }
+    return false;
+}
+
+static void testThreatWin(void) {
+    int found = 0, invalid = 0;
+    for (int t = 0; t < 1500; ++t) {
+        check       = t % 8;
+        Board board = {0};
+        for (int i = 0; i < 16; ++i) board[3 + randomInt(9)][3 + randomInt(9)] = 1 + i % 2;
+        bool finished = false;
+        for (int y = 0; y < BOARD_SIZE; ++y) {
+            for (int x = 0; x < BOARD_SIZE; ++x) finished = finished || lenCheck(board, x, y);
+        }
+
+        Move first;
+        const int stone = 1 + randomInt(2);
+        if (finished || findFourWinOn(board, stone, &first)) continue;
+        if (findThreatWinOn(board, stone, 2, &first) != THREAT_WIN) continue;
+        ++found;
+        if (!replayThreatWin(board, stone, 2, first)) ++invalid;
+    }
+    check = SANSAN | SHISHI;
+    CHECK(invalid == 0);
+    CHECK(found > 100);
+    printf("追い詰め: %d局面で発見\n", found);
+}
+
+// 実戦の38手目まで。次に黒が(7, 10)へ打つと、白に追い詰めの勝ちがある
+static void setLostGame(Board board) {
+    static const int moves[][2] = {{7, 7},   {8, 6},   {8, 7},  {7, 8},   {9, 7},  {6, 7},  {8, 9},   {10, 7},
+                                   {8, 8},   {8, 10},  {9, 9},  {10, 10}, {10, 9}, {7, 9},  {9, 10},  {9, 8},
+                                   {11, 8},  {12, 7},  {9, 11}, {8, 11},  {10, 11}, {11, 9}, {11, 12}, {12, 13},
+                                   {9, 12},  {9, 13},  {8, 13}, {11, 10}, {10, 12}, {8, 12}, {12, 11}, {7, 11},
+                                   {6, 10},  {13, 11}, {6, 11}, {5, 6},   {6, 12}, {6, 9}};
+    for (int i = 0; i < (int)(sizeof moves / sizeof moves[0]); ++i) board[moves[i][1]][moves[i][0]] = 1 + i % 2;
+}
+
+static void testLostGame(void) {
+    Board board = {0};
+    setLostGame(board);
+    const SearchResult result = iterativeDeepening(board, STONE_BLACK, STONE_WHITE, MAX_DEPTH, 3000);
+    CHECK(result.move.y != 10 || result.move.x != 7);
+    CHECK(result.score > -SCORE_FIVE + 1);
+
+    board[10][7] = STONE_BLACK;
+    Move first;
+    CHECK(findThreatWinOn(board, STONE_WHITE, 10, &first) == THREAT_WIN);
+    CHECK(replayThreatWin(board, STONE_WHITE, 10, first));
+}
+
 //--- 制限時間を守る
 static void testTimeLimit(void) {
     Board board = {0};
@@ -443,9 +532,9 @@ static void testTimeLimit(void) {
     putLine(board, STONE_WHITE, 7, 8, 1, -1, 2);
 
     struct timespec start, end;
-    timespec_get(&start, TIME_UTC);
+    clock_gettime(CLOCK_MONOTONIC, &start);
     const SearchResult result = iterativeDeepening(board, STONE_BLACK, STONE_WHITE, MAX_DEPTH, 200);
-    timespec_get(&end, TIME_UTC);
+    clock_gettime(CLOCK_MONOTONIC, &end);
 
     const long long elapsed = (end.tv_sec - start.tv_sec) * 1000LL + (end.tv_nsec - start.tv_nsec) / 1000000;
     CHECK(elapsed < 400);
@@ -489,11 +578,13 @@ int main(void) {
     testJudgeMatchesReferee();
     testWinningCells();
     testFourWin();
+    testThreatWin();
     // 並列化しない場合と、する場合の両方を調べる
     for (int threads = 1; threads <= 8; threads *= 8) {
         setSearchThreads(threads);
         testSearch();
         testTimeLimit();
+        testLostGame();
     }
 
     if (failures > 0) {

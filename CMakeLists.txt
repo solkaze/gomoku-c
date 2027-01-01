@@ -19,6 +19,7 @@ set(SRC
   src/gomoku_ai.c
   src/gomoku.c
   src/prohibit.c
+  src/threat_win.c
   src/zobrist_hash.c
 )
 
@@ -31,6 +32,7 @@ set(HEADERS
   include/gomoku_ai.h
   include/gomoku.h
   include/prohibit.h
+  include/threat_win.h
   include/uint256.h
   include/zobrist_hash.h
 )
